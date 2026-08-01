@@ -32,6 +32,11 @@ See https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest.
 * `require_purpose` - whether to require a `purpose` value
 * `pkce_verifier` - PKCE verifier (random string), see [https://datatracker.ietf.org/doc/html/rfc7636#section-4.1]
 * `require_pkce` - whether to require PKCE when getting the token
+* `max_age` - allowable elapsed time in seconds since the last time the End-User
+  was actively authenticated, see
+  [https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest]. Pass the
+  same value to `oidcc_token:retrieve/3` to have the returned `auth_time` claim
+  checked against it.
 * `redirect_uri` - redirect target after authorization is completed
 * `url_extension` - add custom query parameters to the authorization URL
 * `response_mode` - response mode to use (defaults to `<<"query">>`)
@@ -47,6 +52,7 @@ See https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest.
         require_pkce => boolean(),
         purpose => binary(),
         require_purpose => boolean(),
+        max_age => non_neg_integer(),
         redirect_uri => uri_string:uri_string(),
         url_extension => oidcc_http_util:query_params(),
         response_mode => binary(),
@@ -144,24 +150,27 @@ redirect_params(#oidcc_client_context{client_id = ClientId} = ClientContext, Opt
     QueryParams1 = maybe_append(<<"state">>, maps:get(state, Opts, undefined), QueryParams0),
     QueryParams2 = maybe_append(<<"nonce">>, maps:get(nonce, Opts, undefined), QueryParams1),
     QueryParams3 = maybe_append(<<"purpose">>, maps:get(purpose, Opts, undefined), QueryParams2),
-    QueryParams4 =
+    QueryParams4 = maybe_append(
+        <<"max_age">>, maybe_integer_to_binary(maps:get(max_age, Opts, undefined)), QueryParams3
+    ),
+    QueryParams5 =
         case maps:get(response_mode, Opts, <<"query">>) of
             <<"query">> ->
-                QueryParams3;
+                QueryParams4;
             ResponseMode when is_binary(ResponseMode) ->
-                [{<<"response_mode">>, ResponseMode} | QueryParams3]
+                [{<<"response_mode">>, ResponseMode} | QueryParams4]
         end,
     maybe
         ok ?= validate_purpose_required(Opts),
-        {ok, QueryParams5} ?=
+        {ok, QueryParams6} ?=
             append_code_challenge(
-                Opts, QueryParams4, ClientContext
+                Opts, QueryParams5, ClientContext
             ),
-        QueryParams6 = oidcc_scope:query_append_scope(
-            maps:get(scopes, Opts, [openid]), QueryParams5
+        QueryParams7 = oidcc_scope:query_append_scope(
+            maps:get(scopes, Opts, [openid]), QueryParams6
         ),
-        QueryParams7 = maybe_append_dpop_jkt(QueryParams6, ClientContext),
-        {ok, QueryParams} ?= attempt_request_object(QueryParams7, ClientContext, UrlExtension),
+        QueryParams8 = maybe_append_dpop_jkt(QueryParams7, ClientContext),
+        {ok, QueryParams} ?= attempt_request_object(QueryParams8, ClientContext, UrlExtension),
         attempt_par(QueryParams, ClientContext, Opts)
     end.
 
@@ -222,6 +231,12 @@ maybe_append(_Key, undefined, QueryParams) ->
     QueryParams;
 maybe_append(Key, Value, QueryParams) ->
     [{Key, Value} | QueryParams].
+
+-spec maybe_integer_to_binary(Value :: integer() | undefined) -> binary() | undefined.
+maybe_integer_to_binary(undefined) ->
+    undefined;
+maybe_integer_to_binary(Value) when is_integer(Value) ->
+    integer_to_binary(Value).
 
 -spec validate_purpose_required(Opts) -> ok | {error, purpose_required} when
     Opts :: opts().
@@ -314,16 +329,18 @@ attempt_request_object(
             {ok, ClockSkew} -> ClockSkew
         end,
 
-    Claims = maps:merge(
-        #{
-            <<"iss">> => ClientId,
-            <<"aud">> => Issuer,
-            <<"jti">> => random_string(32),
-            <<"iat">> => os:system_time(seconds),
-            <<"exp">> => os:system_time(seconds) + 30,
-            <<"nbf">> => os:system_time(seconds) - MaxClockSkew
-        },
-        maps:from_list(QueryParams ++ UrlExtension)
+    Claims = numeric_request_object_claims(
+        maps:merge(
+            #{
+                <<"iss">> => ClientId,
+                <<"aud">> => Issuer,
+                <<"jti">> => random_string(32),
+                <<"iat">> => os:system_time(seconds),
+                <<"exp">> => os:system_time(seconds) + 30,
+                <<"nbf">> => os:system_time(seconds) - MaxClockSkew
+            },
+            maps:from_list(QueryParams ++ UrlExtension)
+        )
     ),
     Jwt = jose_jwt:from(Claims),
 
@@ -440,6 +457,20 @@ attempt_par(
         {error, Reason} -> {error, Reason};
         #{} = JsonResponse -> {error, {http_error, 201, JsonResponse}}
     end.
+
+%% A request object carries the authorization request parameters as JSON claims
+%% rather than in their query encoding, and OpenID Connect Core 1.0 section 6.1
+%% gives `max_age' as a number there.
+-spec numeric_request_object_claims(Claims) -> Claims when Claims :: map().
+numeric_request_object_claims(#{<<"max_age">> := MaxAge} = Claims) when is_binary(MaxAge) ->
+    try
+        Claims#{<<"max_age">> => binary_to_integer(MaxAge)}
+    catch
+        error:badarg ->
+            Claims
+    end;
+numeric_request_object_claims(Claims) ->
+    Claims.
 
 -spec essential_params(QueryParams :: oidcc_http_util:query_params()) ->
     oidcc_http_util:query_params().

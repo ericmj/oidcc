@@ -141,6 +141,80 @@ create_redirect_url_test() ->
 
     ok.
 
+create_redirect_url_with_max_age_test() ->
+    PrivDir = code:priv_dir(oidcc),
+
+    {ok, ValidConfigString} = file:read_file(PrivDir ++ "/test/fixtures/example-metadata.json"),
+    {ok, Configuration} = oidcc_provider_configuration:decode_configuration(
+        json:decode(ValidConfigString)
+    ),
+    Jwks = jose_jwk:from_pem_file(PrivDir ++ "/test/fixtures/jwk.pem"),
+
+    ClientContext =
+        oidcc_client_context:from_manual(
+            Configuration, Jwks, <<"client_id">>, <<"client_secret">>
+        ),
+
+    BaseOpts = #{redirect_uri => <<"https://my.server/return">>},
+
+    ?assertEqual(<<"300">>, redirect_url_query_param(ClientContext, BaseOpts#{max_age => 300})),
+
+    %% `max_age' of 0 demands re-authentication, so it must survive rather than
+    %% being treated as absent.
+    ?assertEqual(<<"0">>, redirect_url_query_param(ClientContext, BaseOpts#{max_age => 0})),
+
+    ?assertEqual(undefined, redirect_url_query_param(ClientContext, BaseOpts)),
+
+    ok.
+
+redirect_url_query_param(ClientContext, Opts) ->
+    {ok, Url} = oidcc_authorization:create_redirect_url(ClientContext, Opts),
+    #{query := QueryString} = uri_string:parse(iolist_to_binary(Url)),
+    proplists:get_value(<<"max_age">>, uri_string:dissect_query(QueryString)).
+
+create_redirect_url_with_max_age_in_request_object_test() ->
+    PrivDir = code:priv_dir(oidcc),
+
+    {ok, ValidConfigString} = file:read_file(PrivDir ++ "/test/fixtures/example-metadata.json"),
+    {ok, Configuration0} = oidcc_provider_configuration:decode_configuration(
+        json:decode(ValidConfigString)
+    ),
+    Configuration = Configuration0#oidcc_provider_configuration{
+        request_parameter_supported = true,
+        request_object_signing_alg_values_supported = [<<"HS256">>]
+    },
+
+    ClientId = <<"client_id">>,
+    ClientSecret = <<"at_least_32_character_client_secret">>,
+    Jwks = jose_jwk:from_pem_file(PrivDir ++ "/test/fixtures/jwk.pem"),
+
+    ClientContext =
+        oidcc_client_context:from_manual(Configuration, Jwks, ClientId, ClientSecret),
+
+    {ok, Url} = oidcc_authorization:create_redirect_url(ClientContext, #{
+        redirect_uri => <<"https://my.server/return">>,
+        max_age => 300
+    }),
+
+    #{query := QueryString} = uri_string:parse(iolist_to_binary(Url)),
+    QueryParams = uri_string:dissect_query(QueryString),
+
+    %% Only the essential parameters stay on the URL once a request object is
+    %% produced; `max_age' travels inside it.
+    ?assertEqual(undefined, proplists:get_value(<<"max_age">>, QueryParams)),
+
+    {true, Jwt, _Jws} =
+        jose_jwt:verify(
+            jose_jwk:from_oct(ClientSecret),
+            proplists:get_value(<<"request">>, QueryParams)
+        ),
+
+    %% OpenID Connect Core 1.0 section 6.1 carries `max_age' as a number, not as
+    %% its query encoding.
+    ?assertMatch(#jose_jwt{fields = #{<<"max_age">> := 300}}, Jwt),
+
+    ok.
+
 create_redirect_url_with_request_object_test() ->
     PrivDir = code:priv_dir(oidcc),
 
