@@ -252,9 +252,14 @@ from_manual(
 -doc """
 Apply OpenID Connect / OAuth2 Profiles to the context.
 
-Currently, the only supported profiles are:
+The supported profiles are:
 - `fapi2_security_profile` - https://openid.bitbucket.io/fapi/fapi-2_0-security-profile.html
 - `fapi2_message_signing` - https://openid.bitbucket.io/fapi/fapi-2_0-message-signing.html
+- `fapi2_connectid_au` - https://cdn.connectid.com.au/specifications/oidc-connectid-1_0.html
+- `mtls_constrain` - use the provider's mTLS endpoint aliases, see
+  https://datatracker.ietf.org/doc/html/rfc8705
+- `{restrict, Opts}` - apply individual hardening rules without adopting a whole
+  profile, see `t:oidcc_profile:restrict_opts/0`
 
 It returns an updated `t:t/0` record and a map of options to
 be merged into the `m:oidcc_authorization` and `m:oidcc_token` functions.

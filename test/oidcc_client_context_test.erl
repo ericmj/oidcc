@@ -280,3 +280,187 @@ client_context_fixture() ->
     ClientSecret = <<"client_secret">>,
 
     oidcc_client_context:from_manual(Configuration, Jwks, ClientId, ClientSecret).
+
+apply_profiles_restrict_unknown_key_test() ->
+    ClientContext = client_context_fixture(),
+
+    %% A typo'd key used to reach a function clause and crash out of a function
+    %% specced to return an error tuple.
+    ?assertEqual(
+        {error, {unknown_restriction, require_par}},
+        oidcc_client_context:apply_profiles(ClientContext, #{
+            profiles => [{restrict, #{require_par => true}}]
+        })
+    ),
+
+    ?assertEqual(
+        {error, {unknown_profile, {restrict, not_a_map}}},
+        oidcc_client_context:apply_profiles(ClientContext, #{
+            profiles => [{restrict, not_a_map}]
+        })
+    ),
+
+    ?assertEqual(
+        {ok, ClientContext, #{}},
+        oidcc_client_context:apply_profiles(ClientContext, #{profiles => [{restrict, #{}}]})
+    ),
+
+    ok.
+
+%% Each restriction is asserted on the request it produces, not on the record
+%% field it writes. A field nothing reads back would otherwise look like
+%% hardening while changing nothing.
+apply_profiles_restrict_forbids_par_test() ->
+    #oidcc_client_context{provider_configuration = Configuration0} =
+        ClientContext0 =
+        client_context_fixture(),
+
+    Configuration = Configuration0#oidcc_provider_configuration{
+        require_pushed_authorization_requests = true,
+        pushed_authorization_request_endpoint = <<"https://my.provider/par">>,
+        mtls_endpoint_aliases = #{
+            <<"pushed_authorization_request_endpoint">> => <<"https://my.provider/tls/par">>
+        }
+    },
+    ClientContext1 = ClientContext0#oidcc_client_context{provider_configuration = Configuration},
+
+    {ok, ClientContext, Opts} =
+        oidcc_client_context:apply_profiles(ClientContext1, #{
+            profiles => [{restrict, #{pushed_authorization_requests => forbidden}}, mtls_constrain]
+        }),
+
+    %% No PAR request is made, and a later mtls_constrain cannot reinstate the
+    %% endpoint from the aliases.
+    ok = meck:new(httpc, [no_link]),
+    try
+        ok = meck:expect(httpc, request, fun(_M, _R, _H, _O, _P) ->
+            ct:fail(par_request_was_made)
+        end),
+
+        {ok, Url} =
+            oidcc_authorization:create_redirect_url(
+                ClientContext, maps:merge(Opts, #{redirect_uri => <<"https://my.server/return">>})
+            ),
+
+        ?assertMatch(<<"https://my.provider/auth?", _/binary>>, iolist_to_binary(Url)),
+        ?assertEqual(0, meck:num_calls(httpc, request, '_'))
+    after
+        meck:unload(httpc)
+    end,
+
+    ok.
+
+apply_profiles_restrict_forbids_request_object_test() ->
+    #oidcc_client_context{provider_configuration = Configuration0} =
+        ClientContext0 =
+        client_context_fixture(),
+
+    Configuration = Configuration0#oidcc_provider_configuration{
+        request_parameter_supported = true,
+        request_object_signing_alg_values_supported = [<<"HS256">>]
+    },
+    ClientContext1 = ClientContext0#oidcc_client_context{provider_configuration = Configuration},
+
+    {ok, WithObject, _Opts0} = oidcc_client_context:apply_profiles(ClientContext1, #{profiles => []}),
+    {ok, WithoutObject, _Opts1} =
+        oidcc_client_context:apply_profiles(ClientContext1, #{
+            profiles => [{restrict, #{request_object => forbidden}}]
+        }),
+
+    RedirectUrl = fun(Context) ->
+        {ok, Url} =
+            oidcc_authorization:create_redirect_url(Context, #{
+                redirect_uri => <<"https://my.server/return">>
+            }),
+        iolist_to_binary(Url)
+    end,
+
+    ?assertMatch(<<"https://my.provider/auth?request=", _/binary>>, RedirectUrl(WithObject)),
+    ?assertEqual(nomatch, binary:match(RedirectUrl(WithoutObject), <<"request=">>)),
+
+    ok.
+
+apply_profiles_restrict_pkce_s256_test() ->
+    #oidcc_client_context{provider_configuration = Configuration0} =
+        ClientContext0 =
+        client_context_fixture(),
+
+    %% A provider offering only `plain'. Limiting the method alone would leave
+    %% the deployment with no PKCE at all, so the restriction requires it too.
+    Configuration = Configuration0#oidcc_provider_configuration{
+        code_challenge_methods_supported = [<<"plain">>]
+    },
+    ClientContext1 = ClientContext0#oidcc_client_context{provider_configuration = Configuration},
+
+    {ok, ClientContext, Opts} =
+        oidcc_client_context:apply_profiles(ClientContext1, #{
+            profiles => [{restrict, #{require_pkce_s256 => true}}]
+        }),
+
+    ?assertMatch(#{require_pkce := true}, Opts),
+    ?assertEqual(
+        {error, no_supported_code_challenge},
+        oidcc_authorization:create_redirect_url(
+            ClientContext,
+            maps:merge(Opts, #{
+                redirect_uri => <<"https://my.server/return">>,
+                pkce_verifier => <<"verifier">>
+            })
+        )
+    ),
+
+    ok.
+
+apply_profiles_restrict_signing_algs_test() ->
+    #oidcc_client_context{provider_configuration = OriginalConfiguration} =
+        ClientContext0 =
+        client_context_fixture(),
+
+    #oidcc_provider_configuration{
+        token_endpoint_auth_methods_supported = OriginalAuthMethods,
+        token_endpoint_auth_signing_alg_values_supported = OriginalAuthAlgs
+    } = OriginalConfiguration,
+
+    {ok, ClientContext, _Opts} =
+        oidcc_client_context:apply_profiles(ClientContext0, #{
+            profiles => [{restrict, #{token_signing_alg_values => [<<"EdDSA">>]}}]
+        }),
+
+    #oidcc_client_context{
+        client_id = ClientId,
+        provider_configuration = #oidcc_provider_configuration{
+            issuer = Issuer,
+            id_token_signing_alg_values_supported = IdAlgs,
+            token_endpoint_auth_methods_supported = AuthMethods,
+            token_endpoint_auth_signing_alg_values_supported = AuthAlgs
+        }
+    } = ClientContext,
+
+    ?assertEqual([<<"EdDSA">>], IdAlgs),
+
+    %% Client authentication is deliberately untouched: narrowing it downgrades
+    %% to client_secret_basic or none rather than failing closed.
+    ?assertEqual(OriginalAuthAlgs, AuthAlgs),
+    ?assertEqual(OriginalAuthMethods, AuthMethods),
+
+    %% An excluded algorithm is rejected end to end, not merely un-advertised.
+    Claims = #{
+        <<"iss">> => Issuer,
+        <<"sub">> => <<"sub">>,
+        <<"aud">> => ClientId,
+        <<"iat">> => erlang:system_time(second),
+        <<"exp">> => erlang:system_time(second) + 10
+    },
+    {_Jws, Hs256Token} =
+        jose_jws:compact(
+            jose_jwt:sign(
+                jose_jwk:from_oct(<<"client_secret">>),
+                #{<<"alg">> => <<"HS256">>},
+                jose_jwt:from(Claims)
+            )
+        ),
+
+    ?assertMatch({ok, _Claims}, oidcc_token:validate_id_token(Hs256Token, ClientContext0, #{})),
+    ?assertMatch({error, _Reason}, oidcc_token:validate_id_token(Hs256Token, ClientContext, #{})),
+
+    ok.

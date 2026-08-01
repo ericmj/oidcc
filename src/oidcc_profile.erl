@@ -14,13 +14,64 @@
 -export([apply_profiles/2]).
 
 -export_type([profile/0]).
+-export_type([restrict_opts/0]).
 -export_type([opts/0]).
 -export_type([opts_no_profiles/0]).
 -export_type([error/0]).
 
+-doc """
+Hardening to apply to a client context.
+
+The named profiles apply a fixed set of rules from their specification.
+`{restrict, t:restrict_opts/0}` applies individual rules, for deployments that
+cannot adopt a whole profile.
+""".
 -doc #{since => <<"3.2.0">>}.
 -type profile() ::
-    mtls_constrain | fapi2_security_profile | fapi2_message_signing | fapi2_connectid_au.
+    mtls_constrain
+    | fapi2_security_profile
+    | fapi2_message_signing
+    | fapi2_connectid_au
+    | {restrict, restrict_opts()}.
+
+-doc """
+Hardening to apply without adopting a whole profile.
+
+Every key is optional and an absent key changes nothing. Only rules `oidcc`
+actually enforces are offered: restricting a value the library never reads back
+would look like hardening while doing nothing.
+
+## Parameters
+
+* `token_signing_alg_values` - algorithms accepted when verifying a signature
+  the provider produced: ID tokens, userinfo, JARM responses and DPoP proofs.
+  Intersected with what the provider advertises, so naming an algorithm it does
+  not support cannot add one. Client authentication signing is deliberately not
+  included, see below.
+* `require_pkce_s256` - require PKCE and allow only the `S256` challenge method.
+  The two go together: limiting the method without requiring PKCE would let a
+  provider that offers only `plain` end up with no PKCE at all.
+* `pushed_authorization_requests` - `required` to force PAR, `forbidden` to
+  reject it even when the provider advertises it as required.
+* `request_object` - `required` to force a signed request object, `forbidden` to
+  reject one.
+
+## Client authentication
+
+Restricting `token_endpoint_auth_signing_alg_values_supported` is not offered.
+`oidcc_auth_util` responds to an unusable authentication method by trying the
+next one in its preference list, which ends at `client_secret_basic` and then
+`none`, so narrowing the signing algorithms silently downgrades client
+authentication instead of failing. Use `preferred_auth_methods` to constrain
+that, which fails closed with `no_supported_auth_method`.
+""".
+-doc #{since => <<"3.9.0">>}.
+-type restrict_opts() :: #{
+    token_signing_alg_values => [binary()],
+    require_pkce_s256 => boolean(),
+    pushed_authorization_requests => required | forbidden,
+    request_object => required | forbidden
+}.
 
 -doc #{since => <<"3.2.0">>}.
 -type opts() :: #{
@@ -40,7 +91,7 @@
 }.
 
 -doc #{since => <<"3.2.0">>}.
--type error() :: {unknown_profile, atom()}.
+-type error() :: {unknown_profile, profile() | term()} | {unknown_restriction, term()}.
 
 -doc false.
 -spec apply_profiles(ClientContext, opts()) ->
@@ -175,6 +226,14 @@ apply_profiles(
     },
     Opts1 = Opts0#{profiles := RestProfiles},
     apply_profiles(ClientContext1, Opts1);
+apply_profiles(
+    #oidcc_client_context{} = ClientContext0,
+    #{profiles := [{restrict, RestrictOpts} | RestProfiles]} = Opts0
+) when is_map(RestrictOpts) ->
+    maybe
+        {ok, ClientContext, Opts1} ?= apply_restrictions(ClientContext0, Opts0, RestrictOpts),
+        apply_profiles(ClientContext, Opts1#{profiles => RestProfiles})
+    end;
 apply_profiles(#oidcc_client_context{}, #{profiles := [UnknownProfile | _]}) ->
     {error, {unknown_profile, UnknownProfile}};
 apply_profiles(#oidcc_client_context{} = ClientContext, #{profiles := []} = Opts0) ->
@@ -292,6 +351,103 @@ limit_tls_ciphers(SupportedCipherStrs, Opts) ->
     SslOpts = lists:ukeysort(1, SslOpts1),
     RequestOpts = RequestOpts0#{ssl => SslOpts},
     Opts#{request_opts => RequestOpts}.
+
+%% `maps:fold/3' would apply these in an unspecified order. Restrictions are
+%% independent today, but relying on that silently is how a future key that is
+%% not independent gets missed, so the order is written down here instead.
+-spec apply_restrictions(ClientContext, Opts, restrict_opts()) ->
+    {ok, ClientContext, Opts} | {error, error()}
+when
+    ClientContext :: oidcc_client_context:t(), Opts :: opts().
+apply_restrictions(ClientContext, Opts, RestrictOpts) ->
+    Known = [
+        token_signing_alg_values,
+        require_pkce_s256,
+        pushed_authorization_requests,
+        request_object
+    ],
+    case maps:keys(maps:without(Known, RestrictOpts)) of
+        [] ->
+            {Context, NewOpts} = lists:foldl(
+                fun(Key, Acc) -> apply_restriction(Key, RestrictOpts, Acc) end,
+                {ClientContext, Opts},
+                Known
+            ),
+            {ok, Context, NewOpts};
+        [Unknown | _Rest] ->
+            {error, {unknown_restriction, Unknown}}
+    end.
+
+-spec apply_restriction(Key, restrict_opts(), {ClientContext, Opts}) -> {ClientContext, Opts} when
+    Key :: atom(), ClientContext :: oidcc_client_context:t(), Opts :: opts().
+apply_restriction(token_signing_alg_values, #{token_signing_alg_values := Algs}, {Context, Opts}) ->
+    {limit_token_signing_alg_values(Algs, Context), Opts};
+apply_restriction(require_pkce_s256, #{require_pkce_s256 := true}, {Context, Opts}) ->
+    enforce_s256_pkce(Context, Opts);
+apply_restriction(pushed_authorization_requests, #{pushed_authorization_requests := required}, {
+    Context, Opts
+}) ->
+    {enforce_par(Context), Opts};
+apply_restriction(pushed_authorization_requests, #{pushed_authorization_requests := forbidden}, {
+    Context, Opts
+}) ->
+    {forbid_par(Context), Opts};
+apply_restriction(request_object, #{request_object := required}, {Context, Opts}) ->
+    {enforce_request_object(Context), Opts};
+apply_restriction(request_object, #{request_object := forbidden}, {Context, Opts}) ->
+    {forbid_request_object(Context), Opts};
+apply_restriction(_Key, _RestrictOpts, Acc) ->
+    Acc.
+
+%% Deliberately narrower than `limit_signing_alg_values/2', which also covers the
+%% client authentication and endpoint auth algorithms. See the `restrict_opts()'
+%% documentation for why those are not offered here.
+limit_token_signing_alg_values(AlgSupported, ClientContext0) ->
+    #oidcc_client_context{provider_configuration = ProviderConfiguration0} = ClientContext0,
+    #oidcc_provider_configuration{
+        id_token_signing_alg_values_supported = IdAlg,
+        userinfo_signing_alg_values_supported = UserinfoAlg,
+        authorization_signing_alg_values_supported = AuthorizationAlg,
+        dpop_signing_alg_values_supported = DpopAlg
+    } = ProviderConfiguration0,
+    ProviderConfiguration = ProviderConfiguration0#oidcc_provider_configuration{
+        id_token_signing_alg_values_supported = limit_values(AlgSupported, IdAlg),
+        userinfo_signing_alg_values_supported = limit_values(AlgSupported, UserinfoAlg),
+        authorization_signing_alg_values_supported = limit_values(AlgSupported, AuthorizationAlg),
+        dpop_signing_alg_values_supported = limit_values(AlgSupported, DpopAlg)
+    },
+    ClientContext0#oidcc_client_context{provider_configuration = ProviderConfiguration}.
+
+%% Dropping the endpoint and the mTLS alias as well as the flag, because
+%% `oidcc_authorization' pushes whenever an endpoint is present and
+%% `mtls_constrain' would otherwise reinstate one from the aliases.
+forbid_par(ClientContext0) ->
+    #oidcc_client_context{provider_configuration = ProviderConfiguration0} = ClientContext0,
+    #oidcc_provider_configuration{mtls_endpoint_aliases = Aliases} = ProviderConfiguration0,
+    ProviderConfiguration = ProviderConfiguration0#oidcc_provider_configuration{
+        require_pushed_authorization_requests = false,
+        pushed_authorization_request_endpoint = undefined,
+        mtls_endpoint_aliases = maps:remove(
+            <<"pushed_authorization_request_endpoint">>, Aliases
+        )
+    },
+    ClientContext0#oidcc_client_context{provider_configuration = ProviderConfiguration}.
+
+enforce_request_object(ClientContext0) ->
+    #oidcc_client_context{provider_configuration = ProviderConfiguration0} = ClientContext0,
+    ProviderConfiguration = ProviderConfiguration0#oidcc_provider_configuration{
+        request_parameter_supported = true,
+        require_signed_request_object = true
+    },
+    ClientContext0#oidcc_client_context{provider_configuration = ProviderConfiguration}.
+
+forbid_request_object(ClientContext0) ->
+    #oidcc_client_context{provider_configuration = ProviderConfiguration0} = ClientContext0,
+    ProviderConfiguration = ProviderConfiguration0#oidcc_provider_configuration{
+        request_parameter_supported = false,
+        require_signed_request_object = false
+    },
+    ClientContext0#oidcc_client_context{provider_configuration = ProviderConfiguration}.
 
 limit_values(_Limit, undefined) ->
     undefined;
