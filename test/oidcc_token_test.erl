@@ -2288,6 +2288,56 @@ validate_id_token_auth_time_clock_skew_test() ->
 
     ok.
 
+validate_id_token_additional_claim_validation_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+
+    Token = SignToken(Claims#{<<"groups">> => [<<"admins">>]}),
+    TokenWithoutGroups = SignToken(Claims),
+
+    Validation = fun
+        (#{<<"groups">> := Groups}) when is_list(Groups) -> ok;
+        (_OtherClaims) -> {error, missing_groups}
+    end,
+
+    ?assertMatch(
+        {ok, _Claims},
+        oidcc_token:validate_id_token(Token, ClientContext, #{
+            additional_claim_validation => Validation
+        })
+    ),
+
+    %% The reason is handed back unchanged.
+    ?assertEqual(
+        {error, missing_groups},
+        oidcc_token:validate_id_token(TokenWithoutGroups, ClientContext, #{
+            additional_claim_validation => Validation
+        })
+    ),
+
+    ok.
+
+validate_jwt_with_additional_claim_validation_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+
+    Opts = #{signing_algs => [<<"RS256">>]},
+
+    ?assertEqual(
+        {error, {wrong_sub, <<"sub">>}},
+        oidcc_token:validate_jwt(
+            SignToken(Claims),
+            ClientContext,
+            Opts,
+            fun(#{<<"sub">> := Sub}) -> {error, {wrong_sub, Sub}} end
+        )
+    ),
+
+    ?assertMatch(
+        {ok, _Claims},
+        oidcc_token:validate_jwt(SignToken(Claims), ClientContext, Opts, fun(_Claims) -> ok end)
+    ),
+
+    ok.
+
 auth_time_fixture() ->
     PrivDir = code:priv_dir(oidcc),
 

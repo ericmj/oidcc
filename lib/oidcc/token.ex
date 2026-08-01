@@ -359,6 +359,62 @@ defmodule Oidcc.Token do
       )
 
   @doc """
+  Validate JWT, running an extra claim check of your own
+
+  Same as `validate_jwt/3`, but `additional_claim_validation` is called with the
+  decoded claims after every built-in check has passed. Return `:ok` to accept
+  the token or `{:error, reason}` to reject it, in which case `reason` is
+  returned to the caller unchanged.
+
+  The function runs inside the unknown `kid` retry, so it can be called twice
+  for the same token when a `refresh_jwks` function is configured. Keep it free
+  of side effects.
+
+  ## Examples
+
+      iex> {:ok, pid} =
+      ...>   Oidcc.ProviderConfiguration.Worker.start_link(%{
+      ...>     issuer: "https://api.login.yahoo.com"
+      ...>   })
+      ...>
+      ...> {:ok, client_context} =
+      ...>   Oidcc.ClientContext.from_configuration_worker(
+      ...>     pid,
+      ...>     "client_id",
+      ...>     "client_secret"
+      ...>   )
+      ...>
+      ...> # Get JWT from Authorization header
+      ...> jwt = "jwt"
+      ...>
+      ...> opts = %{
+      ...>   signing_algs: client_context.provider_configuration.id_token_signing_alg_values_supported
+      ...> }
+      ...>
+      ...> Oidcc.Token.validate_jwt(jwt, client_context, opts, fn
+      ...>   %{"groups" => groups} when is_list(groups) -> :ok
+      ...>   _claims -> {:error, :missing_groups}
+      ...> end)
+      ...> # => {:ok, %{"sub" => "sub", ... }}
+
+  """
+  @doc since: "3.9.0"
+  @spec validate_jwt(
+          jwt :: String.t(),
+          client_context :: ClientContext.t(),
+          opts :: :oidcc_token.validate_jwt_opts(),
+          additional_claim_validation :: :oidcc_token.additional_claim_validation()
+        ) :: {:ok, :oidcc_jwt_util.claims()} | {:error, :oidcc_token.error()}
+  def validate_jwt(jwt, client_context, opts, additional_claim_validation),
+    do:
+      :oidcc_token.validate_jwt(
+        jwt,
+        ClientContext.struct_to_record(client_context),
+        opts,
+        additional_claim_validation
+      )
+
+  @doc """
   Retrieve JSON Web Token (JWT) Profile Token
 
   See https://datatracker.ietf.org/doc/html/rfc7523#section-4

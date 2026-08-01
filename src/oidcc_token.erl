@@ -38,6 +38,7 @@ See [`Oidcc.Token`](`m:'Elixir.Oidcc.Token'`).
 -export([validate_jarm/3]).
 -export([validate_id_token/3]).
 -export([validate_jwt/3]).
+-export([validate_jwt/4]).
 -export([authorization_headers/4]).
 -export([authorization_headers/5]).
 
@@ -52,6 +53,7 @@ See [`Oidcc.Token`](`m:'Elixir.Oidcc.Token'`).
 -export_type([refresh_opts_no_sub/0]).
 -export_type([retrieve_opts/0]).
 -export_type([validate_jarm_opts/0]).
+-export_type([additional_claim_validation/0]).
 -export_type([validate_jwt_opts/0]).
 -export_type([t/0]).
 
@@ -136,6 +138,9 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
   `max_age` seconds, see
   [https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation]
   step 12. When absent, `auth_time` is not checked.
+* `additional_claim_validation` - Extra validation to run against the ID token
+  claims once every built-in check has passed. See
+  `t:additional_claim_validation/0`.
 """.
 -doc #{since => <<"3.0.0">>}.
 -type retrieve_opts() ::
@@ -154,8 +159,24 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
         trusted_audiences => [binary()] | any,
         validate_azp => binary() | [binary()] | client_id | any,
         token_request_claims => #{binary() => binary() | integer()},
-        max_age => non_neg_integer()
+        max_age => non_neg_integer(),
+        additional_claim_validation => additional_claim_validation()
     }.
+
+-doc """
+Extra claim validation to run after every built-in check has passed.
+
+The function is called with the decoded claims and must return `ok` to accept
+the token, or `{error, Reason}` to reject it. `Reason` is returned to the caller
+unchanged.
+
+It runs inside the unknown `kid` retry, so it can be called twice for the same
+token when a `refresh_jwks` function is configured. Keep it free of side
+effects.
+""".
+-doc #{since => <<"3.9.0">>}.
+-type additional_claim_validation() ::
+    fun((Claims :: oidcc_jwt_util:claims()) -> ok | {error, term()}).
 
 -doc "See `t:refresh_opts_no_sub/0`.".
 -doc #{since => <<"3.0.0">>}.
@@ -949,6 +970,9 @@ validate_id_token(IdToken, ClientContext, Opts) when is_map(Opts) ->
         end,
 
     MaxAge = maps:get(max_age, Opts, undefined),
+    AdditionalClaimValidation = maps:get(
+        additional_claim_validation, Opts, fun(_Claims) -> ok end
+    ),
 
     validate_jwt(IdToken, ClientContext, ValidateOpts, fun(Claims) ->
         maybe
@@ -956,6 +980,7 @@ validate_id_token(IdToken, ClientContext, Opts) when is_map(Opts) ->
             ok ?= verify_missing_required_claims(Claims),
             ok ?= verify_azp_claim(Claims, ValidateAzp),
             ok ?= verify_auth_time_claim(Claims, MaxAge),
+            ok ?= AdditionalClaimValidation(Claims),
             ok
         end
     end).
@@ -1023,6 +1048,29 @@ when
 validate_jwt(Token, ClientContext, Opts) when is_map(Opts) ->
     validate_jwt(Token, ClientContext, Opts, fun(_Claims) -> ok end).
 
+-doc """
+Validate a JWT, running an extra claim check of your own.
+
+Same as `validate_jwt/3`, but `AdditionalClaimValidation` is called with the
+decoded claims after every built-in check has passed. Return `ok` to accept the
+token or `{error, Reason}` to reject it, in which case `Reason` is returned to
+the caller unchanged.
+
+The function runs inside the unknown `kid` retry, so it can be called twice for
+the same token when a `refresh_jwks` function is configured. Keep it free of
+side effects.
+
+## Examples
+
+```erlang
+{ok, Claims} =
+  oidcc_token:validate_jwt(Jwt, ClientContext, Opts, fun
+    (#{<<"groups">> := Groups}) when is_list(Groups) -> ok;
+    (_Claims) -> {error, missing_groups}
+  end).
+```
+""".
+-doc #{since => <<"3.9.0">>}.
 -spec validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
     {ok, Claims} | {error, error()}
 when
@@ -1030,7 +1078,7 @@ when
     ClientContext :: oidcc_client_context:t(),
     Opts :: validate_jwt_opts(),
     Claims :: oidcc_jwt_util:claims(),
-    AdditionalClaimValidation :: fun((Claims) -> ok | {error, error()}).
+    AdditionalClaimValidation :: additional_claim_validation().
 validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
     RefreshJwksFun = maps:get(refresh_jwks, Opts, undefined),
     unknown_kid_retry(
@@ -1050,7 +1098,7 @@ when
     ClientContext :: oidcc_client_context:t(),
     Opts :: validate_jwt_opts(),
     Claims :: oidcc_jwt_util:claims(),
-    AdditionalClaimValidation :: fun((Claims) -> ok | {error, error()}).
+    AdditionalClaimValidation :: additional_claim_validation().
 int_validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
     #oidcc_client_context{
         provider_configuration = Configuration,
