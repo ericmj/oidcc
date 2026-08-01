@@ -93,6 +93,14 @@ validate_logout_token_test() ->
         )
     ),
 
+    %% A null `sub' would have the caller correlating a session against nothing.
+    ?assertEqual(
+        {error, sub_or_sid_required},
+        oidcc_logout:validate_logout_token(
+            SignToken(Claims#{<<"sub">> => null}), ClientContext, #{}
+        )
+    ),
+
     ok.
 
 validate_logout_token_events_test() ->
@@ -119,6 +127,25 @@ validate_logout_token_events_test() ->
         oidcc_logout:validate_logout_token(
             SignToken(Claims#{<<"events">> => <<"backchannel-logout">>}), ClientContext, #{}
         )
+    ),
+
+    %% Section 2.4 and RFC 8417 both require the member value to be an object.
+    lists:foreach(
+        fun(Member) ->
+            ?assertMatch(
+                {error, {invalid_claim, <<"events">>, _Claims}},
+                oidcc_logout:validate_logout_token(
+                    SignToken(Claims#{
+                        <<"events">> => #{
+                            <<"http://schemas.openid.net/event/backchannel-logout">> => Member
+                        }
+                    }),
+                    ClientContext,
+                    #{}
+                )
+            )
+        end,
+        [<<"not an object">>, null, [], 1]
     ),
 
     ok.
@@ -170,43 +197,67 @@ validate_logout_token_required_claims_test() ->
 
     ok.
 
-validate_logout_token_typ_test() ->
-    {ClientContext, _SignToken, Claims} = logout_token_fixture(),
+%% Section 2.4: a Logout Token MUST be signed. Decrypting proves only that the
+%% sender had the RP's public encryption key, which is published, so an
+%% encrypted-but-unsigned token is an unauthenticated forgery.
+validate_logout_token_unsigned_jwe_test() ->
     PrivDir = code:priv_dir(oidcc),
+
+    {ok, ConfigurationBinary} = file:read_file(PrivDir ++ "/test/fixtures/example-metadata.json"),
+    {ok, #oidcc_provider_configuration{issuer = Issuer} = Configuration0} = oidcc_provider_configuration:decode_configuration(
+        json:decode(ConfigurationBinary)
+    ),
+    Configuration = Configuration0#oidcc_provider_configuration{
+        id_token_encryption_alg_values_supported = [<<"RSA-OAEP">>],
+        id_token_encryption_enc_values_supported = [<<"A256GCM">>]
+    },
+
     Jwk = jose_jwk:from_pem_file(PrivDir ++ "/test/fixtures/jwk.pem"),
+    ClientId = <<"client_id">>,
+    ClientContext =
+        oidcc_client_context:from_manual(Configuration, Jwk, ClientId, <<"client_secret">>),
 
-    SignWithTyp =
-        fun(Typ) ->
-            Jws =
-                case Typ of
-                    undefined -> #{<<"alg">> => <<"RS256">>};
-                    _Other -> #{<<"alg">> => <<"RS256">>, <<"typ">> => Typ}
-                end,
-            {_Jws, Token} =
-                jose_jws:compact(jose_jwt:sign(Jwk, Jws, jose_jwt:from(Claims))),
-            Token
-        end,
+    Claims =
+        #{
+            <<"iss">> => Issuer,
+            <<"sub">> => <<"victim">>,
+            <<"aud">> => ClientId,
+            <<"iat">> => erlang:system_time(second),
+            <<"exp">> => erlang:system_time(second) + 10,
+            <<"jti">> => <<"jti">>,
+            <<"events">> => #{
+                <<"http://schemas.openid.net/event/backchannel-logout">> => #{}
+            }
+        },
 
-    ?assertMatch(
-        {ok, _Claims},
-        oidcc_logout:validate_logout_token(SignWithTyp(<<"logout+jwt">>), ClientContext, #{})
-    ),
-    ?assertMatch(
-        {ok, _Claims},
-        oidcc_logout:validate_logout_token(
-            SignWithTyp(<<"application/logout+jwt">>), ClientContext, #{}
-        )
-    ),
-    %% `JWT` is the generic type of RFC 7519 and is what most signers emit.
-    ?assertMatch(
-        {ok, _Claims},
-        oidcc_logout:validate_logout_token(SignWithTyp(<<"JWT">>), ClientContext, #{})
-    ),
+    %% Encrypted with the published key, signed by nobody.
+    {_Jwe, Forged} =
+        jose_jwe:compact(
+            jose_jwk:block_encrypt(
+                iolist_to_binary(json:encode(Claims)),
+                #{<<"alg">> => <<"RSA-OAEP">>, <<"enc">> => <<"A256GCM">>},
+                Jwk
+            )
+        ),
 
-    %% A token that announces a different type is not a logout token.
     ?assertEqual(
-        {error, {invalid_typ, <<"at+jwt">>}},
-        oidcc_logout:validate_logout_token(SignWithTyp(<<"at+jwt">>), ClientContext, #{})
+        {error, not_signed},
+        oidcc_logout:validate_logout_token(Forged, ClientContext, #{})
+    ),
+
+    %% Signed then encrypted is the shape the spec allows, and still works.
+    {_InnerJws, Signed} =
+        jose_jws:compact(jose_jwt:sign(Jwk, #{<<"alg">> => <<"RS256">>}, jose_jwt:from(Claims))),
+    {_OuterJwe, SignedThenEncrypted} =
+        jose_jwe:compact(
+            jose_jwk:block_encrypt(
+                Signed, #{<<"alg">> => <<"RSA-OAEP">>, <<"enc">> => <<"A256GCM">>}, Jwk
+            )
+        ),
+
+    ?assertMatch(
+        {ok, #{<<"sub">> := <<"victim">>}},
+        oidcc_logout:validate_logout_token(SignedThenEncrypted, ClientContext, #{})
     ),
 
     ok.

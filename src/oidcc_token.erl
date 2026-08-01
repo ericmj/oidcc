@@ -239,6 +239,12 @@ Options for validating a JWT.
 * `required_claims` - claims that must be present. Defaults to the claims an ID
   Token always carries, `iss`, `sub`, `aud`, `exp` and `iat`. Token types with a
   different set, such as a back-channel logout token, pass their own.
+* `require_signed` - reject a token that arrived encrypted but not signed.
+  Decrypting proves only that the sender had the recipient's public key, which
+  for an RP is published, so encryption on its own authenticates nothing.
+  Defaults to `false`, since an ID Token reaches oidcc through a channel that
+  authenticates it by other means. Token types that arrive unsolicited from an
+  unauthenticated caller set it.
 """.
 -doc #{since => <<"3.2.0">>}.
 -type validate_jwt_opts() ::
@@ -248,7 +254,8 @@ Options for validating a JWT.
         encryption_encs => [binary()] | undefined,
         trusted_audiences => [binary()] | any,
         refresh_jwks => oidcc_jwt_util:refresh_jwks_for_unknown_kid_fun(),
-        required_claims => [binary()]
+        required_claims => [binary()],
+        require_signed => boolean()
     }.
 
 %% OpenID Connect Core 1.0 section 2, the claims an ID Token always carries.
@@ -263,6 +270,7 @@ Options for validating a JWT.
     | no_supported_auth_method
     | bad_access_token_hash
     | sub_invalid
+    | not_signed
     | token_expired
     | token_not_yet_valid
     | {none_alg_used, Token :: t()}
@@ -1097,6 +1105,7 @@ int_validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
     Jwks = oidcc_jwt_util:merge_client_secret_oct_keys(Jwks2, EncryptionAlgs, ClientSecret),
     TrustedAudiences = maps:get(trusted_audiences, Opts, any),
     RequiredClaims = maps:get(required_claims, Opts, ?DEFAULT_REQUIRED_CLAIMS),
+    RequireSigned = maps:get(require_signed, Opts, false),
 
     maybe
         {ok, {#jose_jwt{fields = Claims}, Jws}} ?=
@@ -1123,6 +1132,9 @@ int_validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
                 {error, {none_alg_used, Claims}};
             #jose_jws{} ->
                 {ok, Claims};
+            %% Decryption succeeded but the plaintext carried no signature.
+            #jose_jwe{} when RequireSigned ->
+                {error, not_signed};
             #jose_jwe{} ->
                 {ok, Claims}
         end

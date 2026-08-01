@@ -68,16 +68,17 @@ defmodule Oidcc.Logout do
 
   See https://openid.net/specs/openid-connect-backchannel-1_0.html#Validation.
 
-  The signature, `iss`, `aud`, `exp` and `iat` are validated the same way an ID
-  Token is, using the provider's ID Token signing and encryption algorithms. On
-  top of that, `jti` is required, `events` must carry the back-channel logout
-  member, at least one of `sub` and `sid` must be present, and `nonce` must not
-  be.
+  The token must be signed. The signature, `iss`, `aud` and `exp` are validated
+  the way an ID Token's are, using the provider's ID Token signing and
+  encryption algorithms; `iat` is required to be present but its value is not
+  checked for freshness. On top of that, `jti` is required, `events` must carry
+  the back-channel logout member, at least one of `sub` and `sid` must be
+  present, and `nonce` must not be.
 
-  Two of the optional checks in section 2.6 are the Relying Party's, because
-  they need session state the library does not hold: that no logout token with
-  the same `jti` was recently accepted, and that `iss` and `sid` match a session
-  this client actually has. Do both against the returned claims.
+  The optional checks in section 2.6 are the Relying Party's, because they need
+  session state the library does not hold: that no logout token with the same
+  `jti` was recently accepted, and that `iss` and any `sub` or `sid` match a
+  session this client actually has. Do them against the returned claims.
 
   ## Examples
 
@@ -96,8 +97,8 @@ defmodule Oidcc.Logout do
       ...> # Get `logout_token` from the back-channel logout request body
       ...> logout_token = "logout_token"
       ...>
-      ...> Oidcc.Logout.validate_logout_token(logout_token, client_context, %{})
-      ...> # => {:ok, %{"sid" => session_id}}
+      ...> {:error, _reason} =
+      ...>   Oidcc.Logout.validate_logout_token(logout_token, client_context, %{})
 
   """
   @doc since: "3.9.0"

@@ -26,7 +26,6 @@
     | {invalid_claim, Claim :: binary(), Claims :: oidcc_jwt_util:claims()}
     | sub_or_sid_required
     | nonce_prohibited
-    | {invalid_typ, Typ :: binary()}
     | oidcc_token:error().
 
 -doc """
@@ -151,16 +150,17 @@ Validate a Back-Channel Logout Token.
 
 See https://openid.net/specs/openid-connect-backchannel-1_0.html#Validation.
 
-The signature, `iss`, `aud`, `exp` and `iat` are validated the same way an ID
-Token is, using the provider's ID Token signing and encryption algorithms. On
-top of that, `jti` is required, `events` must carry the back-channel logout
-member, at least one of `sub` and `sid` must be present, and `nonce` must not
-be.
+The token must be signed. The signature, `iss`, `aud` and `exp` are validated the
+way an ID Token's are, using the provider's ID Token signing and encryption
+algorithms; `iat` is required to be present but its value is not checked for
+freshness. On top of that, `jti` is required, `events` must carry the
+back-channel logout member, at least one of `sub` and `sid` must be present, and
+`nonce` must not be.
 
-Two of the optional checks in section 2.6 are the Relying Party's, because they
-need session state the library does not hold: that no logout token with the same
-`jti` was recently accepted, and that `iss` and `sid` match a session this client
-actually has. Do both against the returned claims.
+The optional checks in section 2.6 are the Relying Party's, because they need
+session state the library does not hold: that no logout token with the same `jti`
+was recently accepted, and that `iss` and any `sub` or `sid` match a session this
+client actually has. Do them against the returned claims.
 
 ## Examples
 
@@ -198,52 +198,28 @@ validate_logout_token(LogoutToken, ClientContext, Opts) ->
         encryption_encs => EncryptionEncs,
         %% A logout token has no `sub' when it identifies the session by `sid',
         %% so the ID Token set does not apply.
-        required_claims => [<<"iss">>, <<"aud">>, <<"exp">>, <<"iat">>, <<"jti">>]
+        required_claims => [<<"iss">>, <<"aud">>, <<"exp">>, <<"iat">>, <<"jti">>],
+        %% Section 2.4: a Logout Token MUST be signed. This one arrives
+        %% unsolicited from an unauthenticated caller, and the RP's encryption
+        %% key is published, so accepting encryption as proof of origin would
+        %% let anyone terminate any session.
+        require_signed => true
     }),
 
     maybe
         {ok, Claims} ?= oidcc_token:validate_jwt(LogoutToken, ClientContext, ValidateOpts),
-        ok ?= verify_typ_header(LogoutToken),
         ok ?= verify_events_claim(Claims),
         ok ?= verify_subject_claims(Claims),
         ok ?= verify_nonce_prohibited(Claims),
         {ok, Claims}
     end.
 
-%% Section 2.4 recommends typing a logout token as `logout+jwt'. Section 2.6
-%% does not make checking it a validation step, and the generic `JWT' type of
-%% RFC 7519 is what most signers emit, so both are accepted along with an absent
-%% header. A token announcing some other type, `at+jwt' say, is a different kind
-%% of token and is rejected. The header is covered by the signature, which has
-%% been verified by the time this runs. An encrypted token hides the inner
-%% header, so it is skipped there.
--spec verify_typ_header(LogoutToken :: binary()) -> ok | {error, error()}.
-verify_typ_header(LogoutToken) ->
-    case binary:split(iolist_to_binary(LogoutToken), <<".">>, [global]) of
-        [Protected, _Payload, _Signature] ->
-            case protected_typ(Protected) of
-                undefined -> ok;
-                <<"jwt">> -> ok;
-                <<"application/jwt">> -> ok;
-                <<"logout+jwt">> -> ok;
-                <<"application/logout+jwt">> -> ok;
-                Typ -> {error, {invalid_typ, Typ}}
-            end;
-        _Encrypted ->
-            ok
-    end.
-
--spec protected_typ(Protected :: binary()) -> binary() | undefined.
-protected_typ(Protected) ->
-    try json:decode(base64:decode(Protected, #{mode => urlsafe, padding => false})) of
-        #{<<"typ">> := Typ} when is_binary(Typ) -> string:lowercase(Typ);
-        #{} -> undefined
-    catch
-        _:_ -> undefined
-    end.
-
 -spec verify_events_claim(Claims :: oidcc_jwt_util:claims()) -> ok | {error, error()}.
-verify_events_claim(#{<<"events">> := #{?BACKCHANNEL_LOGOUT_EVENT := _Member}}) ->
+%% Section 2.4 and RFC 8417: the member value MUST be a JSON object, and SHOULD
+%% be the empty one.
+verify_events_claim(#{<<"events">> := #{?BACKCHANNEL_LOGOUT_EVENT := Member}}) when
+    is_map(Member)
+->
     ok;
 verify_events_claim(#{<<"events">> := _Events} = Claims) ->
     {error, {invalid_claim, <<"events">>, Claims}};
@@ -251,9 +227,9 @@ verify_events_claim(Claims) ->
     {error, {missing_claim, <<"events">>, Claims}}.
 
 -spec verify_subject_claims(Claims :: oidcc_jwt_util:claims()) -> ok | {error, error()}.
-verify_subject_claims(#{<<"sub">> := _Sub}) ->
+verify_subject_claims(#{<<"sub">> := Sub}) when is_binary(Sub) ->
     ok;
-verify_subject_claims(#{<<"sid">> := _Sid}) ->
+verify_subject_claims(#{<<"sid">> := Sid}) when is_binary(Sid) ->
     ok;
 verify_subject_claims(_Claims) ->
     {error, sub_or_sid_required}.
