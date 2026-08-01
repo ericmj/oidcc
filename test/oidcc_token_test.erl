@@ -2220,6 +2220,108 @@ validate_id_token_rotation_test() ->
 
     ok.
 
+validate_id_token_auth_time_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+
+    Now = erlang:system_time(second),
+
+    %% Without `max_age' the claim carries no requirement.
+    ?assertMatch(
+        {ok, _Claims}, oidcc_token:validate_id_token(SignToken(Claims), ClientContext, #{})
+    ),
+    ?assertMatch(
+        {ok, _Claims},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => Now - 3600}), ClientContext, #{}
+        )
+    ),
+
+    %% With `max_age' a recent `auth_time' passes and a stale one does not.
+    ?assertMatch(
+        {ok, _Claims},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => Now - 10}), ClientContext, #{max_age => 300}
+        )
+    ),
+    ?assertEqual(
+        {error, auth_time_too_old},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => Now - 3600}), ClientContext, #{max_age => 300}
+        )
+    ),
+
+    %% `max_age' of 0 means the End-User must have just authenticated.
+    ?assertEqual(
+        {error, auth_time_too_old},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => Now - 10}), ClientContext, #{max_age => 0}
+        )
+    ),
+
+    %% `max_age' makes `auth_time' required.
+    ?assertMatch(
+        {error, {missing_claim, <<"auth_time">>, _Claims}},
+        oidcc_token:validate_id_token(SignToken(Claims), ClientContext, #{max_age => 300})
+    ),
+
+    ok.
+
+validate_id_token_auth_time_clock_skew_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+
+    Token = SignToken(Claims#{<<"auth_time">> => erlang:system_time(second) - 310}),
+
+    ?assertEqual(
+        {error, auth_time_too_old},
+        oidcc_token:validate_id_token(Token, ClientContext, #{max_age => 300})
+    ),
+
+    application:set_env(oidcc, max_clock_skew, 30),
+    try
+        ?assertMatch(
+            {ok, _Claims},
+            oidcc_token:validate_id_token(Token, ClientContext, #{max_age => 300})
+        )
+    after
+        application:unset_env(oidcc, max_clock_skew)
+    end,
+
+    ok.
+
+auth_time_fixture() ->
+    PrivDir = code:priv_dir(oidcc),
+
+    {ok, ConfigurationBinary} = file:read_file(PrivDir ++ "/test/fixtures/example-metadata.json"),
+    {ok, #oidcc_provider_configuration{issuer = Issuer} = Configuration} = oidcc_provider_configuration:decode_configuration(
+        json:decode(ConfigurationBinary)
+    ),
+
+    Jwk = jose_jwk:from_pem_file(PrivDir ++ "/test/fixtures/jwk.pem"),
+    ClientId = <<"client_id">>,
+
+    ClientContext =
+        oidcc_client_context:from_manual(Configuration, Jwk, ClientId, <<"client_secret">>),
+
+    Claims =
+        #{
+            <<"iss">> => Issuer,
+            <<"sub">> => <<"sub">>,
+            <<"aud">> => ClientId,
+            <<"iat">> => erlang:system_time(second),
+            <<"exp">> => erlang:system_time(second) + 10
+        },
+
+    SignToken =
+        fun(TokenClaims) ->
+            {_Jws, Token} =
+                jose_jws:compact(
+                    jose_jwt:sign(Jwk, #{<<"alg">> => <<"RS256">>}, jose_jwt:from(TokenClaims))
+                ),
+            Token
+        end,
+
+    {ClientContext, SignToken, Claims}.
+
 validate_jwt_test() ->
     #oidcc_client_context{
         client_id = ClientId,

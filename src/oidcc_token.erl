@@ -131,6 +131,11 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
   binary or a list of binaries is given, validate that the `azp` claim matches
   one of those.
 * `token_request_claims` - Additional claims to use with the token request.
+* `max_age` - the `max_age` given to `oidcc_authorization:create_redirect_url/2`.
+  When present, the `auth_time` claim is required and must be no older than
+  `max_age` seconds, see
+  [https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation]
+  step 12. When absent, `auth_time` is not checked.
 """.
 -doc #{since => <<"3.0.0">>}.
 -type retrieve_opts() ::
@@ -148,7 +153,8 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
         dpop_nonce => binary(),
         trusted_audiences => [binary()] | any,
         validate_azp => binary() | [binary()] | client_id | any,
-        token_request_claims => #{binary() => binary() | integer()}
+        token_request_claims => #{binary() => binary() | integer()},
+        max_age => non_neg_integer()
     }.
 
 -doc "See `t:refresh_opts_no_sub/0`.".
@@ -244,6 +250,7 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
     | sub_invalid
     | token_expired
     | token_not_yet_valid
+    | auth_time_too_old
     | {none_alg_used, Token :: t()}
     | {missing_claim, ExpClaim :: {binary(), term()}, Claims :: oidcc_jwt_util:claims()}
     | {grant_type_not_supported,
@@ -941,11 +948,14 @@ validate_id_token(IdToken, ClientContext, Opts) when is_map(Opts) ->
             List when is_list(List) -> List
         end,
 
+    MaxAge = maps:get(max_age, Opts, undefined),
+
     validate_jwt(IdToken, ClientContext, ValidateOpts, fun(Claims) ->
         maybe
             ok ?= oidcc_jwt_util:verify_claims(Claims, ExpClaims),
             ok ?= verify_missing_required_claims(Claims),
             ok ?= verify_azp_claim(Claims, ValidateAzp),
+            ok ?= verify_auth_time_claim(Claims, MaxAge),
             ok
         end
     end).
@@ -1218,6 +1228,27 @@ verify_nbf_claim(#{<<"nbf">> := Expiry}) ->
     end;
 verify_nbf_claim(_Claims) ->
     ok.
+
+%% OpenID Connect Core 1.0 section 3.1.3.7 step 12: when `max_age' was used, the
+%% `auth_time' claim is required and the client checks how much time has elapsed
+%% since the End-User last authenticated. Without `max_age' the claim carries no
+%% requirement, so it is left alone.
+-spec verify_auth_time_claim(Claims, MaxAge) -> ok | {error, error()} when
+    Claims :: oidcc_jwt_util:claims(), MaxAge :: non_neg_integer() | undefined.
+verify_auth_time_claim(_Claims, undefined) ->
+    ok;
+verify_auth_time_claim(#{<<"auth_time">> := AuthTime}, MaxAge) ->
+    MaxClockSkew =
+        case application:get_env(oidcc, max_clock_skew) of
+            undefined -> 0;
+            {ok, ClockSkew} -> ClockSkew
+        end,
+    case erlang:system_time(second) > AuthTime + MaxAge + MaxClockSkew of
+        true -> {error, auth_time_too_old};
+        false -> ok
+    end;
+verify_auth_time_claim(Claims, _MaxAge) ->
+    {error, {missing_claim, <<"auth_time">>, Claims}}.
 
 -spec verify_missing_required_claims(Claims) -> ok | {error, error()} when
     Claims :: oidcc_jwt_util:claims().
