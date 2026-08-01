@@ -225,6 +225,21 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
     dpop_nonce => binary()
 }.
 
+-doc """
+Options for validating a JWT.
+
+## Fields
+
+* `signing_algs`, `encryption_algs`, `encryption_encs` - algorithms the token
+  may use.
+* `trusted_audiences` - if present, a list of additional audience values to
+  accept. Defaults to `any` which allows any additional values.
+* `refresh_jwks` - How to handle tokens with an unknown `kid`.
+  See `t:oidcc_jwt_util:refresh_jwks_for_unknown_kid_fun/0`.
+* `required_claims` - claims that must be present. Defaults to the claims an ID
+  Token always carries, `iss`, `sub`, `aud`, `exp` and `iat`. Token types with a
+  different set, such as a back-channel logout token, pass their own.
+""".
 -doc #{since => <<"3.2.0">>}.
 -type validate_jwt_opts() ::
     #{
@@ -232,8 +247,14 @@ See https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.3.
         encryption_algs => [binary()] | undefined,
         encryption_encs => [binary()] | undefined,
         trusted_audiences => [binary()] | any,
-        refresh_jwks => oidcc_jwt_util:refresh_jwks_for_unknown_kid_fun()
+        refresh_jwks => oidcc_jwt_util:refresh_jwks_for_unknown_kid_fun(),
+        required_claims => [binary()]
     }.
+
+%% OpenID Connect Core 1.0 section 2, the claims an ID Token always carries.
+%% Other token types built on the same validation have their own set, so the
+%% list is an option rather than a constant.
+-define(DEFAULT_REQUIRED_CLAIMS, [<<"iss">>, <<"sub">>, <<"aud">>, <<"exp">>, <<"iat">>]).
 
 -doc #{since => <<"3.0.0">>}.
 -type error() ::
@@ -944,7 +965,7 @@ validate_id_token(IdToken, ClientContext, Opts) when is_map(Opts) ->
     validate_jwt(IdToken, ClientContext, ValidateOpts, fun(Claims) ->
         maybe
             ok ?= oidcc_jwt_util:verify_claims(Claims, ExpClaims),
-            ok ?= verify_missing_required_claims(Claims),
+            ok ?= verify_missing_required_claims(Claims, ?DEFAULT_REQUIRED_CLAIMS),
             ok ?= verify_azp_claim(Claims, ValidateAzp),
             ok
         end
@@ -1075,6 +1096,7 @@ int_validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
     Jwks2 = oidcc_jwt_util:merge_client_secret_oct_keys(Jwks1, SigningAlgs, ClientSecret),
     Jwks = oidcc_jwt_util:merge_client_secret_oct_keys(Jwks2, EncryptionAlgs, ClientSecret),
     TrustedAudiences = maps:get(trusted_audiences, Opts, any),
+    RequiredClaims = maps:get(required_claims, Opts, ?DEFAULT_REQUIRED_CLAIMS),
 
     maybe
         {ok, {#jose_jwt{fields = Claims}, Jws}} ?=
@@ -1091,7 +1113,7 @@ int_validate_jwt(Token, ClientContext, Opts, AdditionalClaimValidation) ->
                     [{<<"iss">>, {regex, Pattern}}]
             end,
         ok ?= oidcc_jwt_util:verify_claims(Claims, ExpectedClaims),
-        ok ?= verify_missing_required_claims(Claims),
+        ok ?= verify_missing_required_claims(Claims, RequiredClaims),
         ok ?= verify_aud_claim(Claims, ClientId, TrustedAudiences),
         ok ?= verify_exp_claim(Claims),
         ok ?= verify_nbf_claim(Claims),
@@ -1219,10 +1241,9 @@ verify_nbf_claim(#{<<"nbf">> := Expiry}) ->
 verify_nbf_claim(_Claims) ->
     ok.
 
--spec verify_missing_required_claims(Claims) -> ok | {error, error()} when
-    Claims :: oidcc_jwt_util:claims().
-verify_missing_required_claims(Claims) ->
-    Required = [<<"iss">>, <<"sub">>, <<"aud">>, <<"exp">>, <<"iat">>],
+-spec verify_missing_required_claims(Claims, Required) -> ok | {error, error()} when
+    Claims :: oidcc_jwt_util:claims(), Required :: [binary()].
+verify_missing_required_claims(Claims, Required) ->
     CheckKeys = fun(Key, _Val, Acc) -> lists:delete(Key, Acc) end,
     case maps:fold(CheckKeys, Required, Claims) of
         [] ->
