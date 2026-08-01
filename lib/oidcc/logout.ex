@@ -62,4 +62,57 @@ defmodule Oidcc.Logout do
 
     :oidcc_logout.initiate_url(token, client_context, opts)
   end
+
+  @doc """
+  Validate a Back-Channel Logout Token
+
+  See https://openid.net/specs/openid-connect-backchannel-1_0.html#Validation.
+
+  The signature, `iss`, `aud`, `exp` and `iat` are validated the same way an ID
+  Token is, using the provider's ID Token signing and encryption algorithms. On
+  top of that, `jti` is required, `events` must carry the back-channel logout
+  member, at least one of `sub` and `sid` must be present, and `nonce` must not
+  be.
+
+  Two of the optional checks in section 2.6 are the Relying Party's, because
+  they need session state the library does not hold: that no logout token with
+  the same `jti` was recently accepted, and that `iss` and `sid` match a session
+  this client actually has. Do both against the returned claims.
+
+  ## Examples
+
+      iex> {:ok, pid} =
+      ...>   Oidcc.ProviderConfiguration.Worker.start_link(%{
+      ...>     issuer: "https://erlef-test-w4a8z2.zitadel.cloud"
+      ...>   })
+      ...>
+      ...> {:ok, client_context} =
+      ...>   Oidcc.ClientContext.from_configuration_worker(
+      ...>     pid,
+      ...>     "client_id",
+      ...>     :unauthenticated
+      ...>   )
+      ...>
+      ...> # Get `logout_token` from the back-channel logout request body
+      ...> logout_token = "logout_token"
+      ...>
+      ...> Oidcc.Logout.validate_logout_token(logout_token, client_context, %{})
+      ...> # => {:ok, %{"sid" => session_id}}
+
+  """
+  @doc since: "3.9.0"
+  @spec validate_logout_token(
+          logout_token :: String.t(),
+          client_context :: ClientContext.t(),
+          opts :: :oidcc_logout.validate_logout_token_opts()
+        ) ::
+          {:ok, :oidcc_jwt_util.claims()}
+          | {:error, :oidcc_logout.error()}
+  def validate_logout_token(logout_token, client_context, opts \\ %{}) do
+    :oidcc_logout.validate_logout_token(
+      logout_token,
+      ClientContext.struct_to_record(client_context),
+      opts
+    )
+  end
 end
