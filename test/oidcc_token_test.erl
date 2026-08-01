@@ -2338,6 +2338,89 @@ validate_jwt_with_additional_claim_validation_test() ->
 
     ok.
 
+%% A provider sending the wrong JSON type for a time claim is remote input, so
+%% it has to come back as an error rather than a badarith out of a function
+%% specced to return an error tuple. Reachable without a signature, because a
+%% `none' alg token still runs the claim checks.
+validate_id_token_non_numeric_time_claims_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+
+    ?assertMatch(
+        {error, {missing_claim, <<"auth_time">>, _Claims}},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => <<"1234">>}), ClientContext, #{max_age => 300}
+        )
+    ),
+    ?assertMatch(
+        {error, {missing_claim, <<"auth_time">>, _Claims}},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => null}), ClientContext, #{max_age => 300}
+        )
+    ),
+
+    ?assertMatch(
+        {error, {missing_claim, <<"exp">>, _Claims}},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"exp">> => <<"1234">>}), ClientContext, #{}
+        )
+    ),
+    ?assertMatch(
+        {error, {missing_claim, <<"nbf">>, _Claims}},
+        oidcc_token:validate_id_token(SignToken(Claims#{<<"nbf">> => [1]}), ClientContext, #{})
+    ),
+
+    %% A float is a legitimate JSON number.
+    ?assertMatch(
+        {ok, _Claims},
+        oidcc_token:validate_id_token(
+            SignToken(Claims#{<<"auth_time">> => erlang:system_time(second) - 1.5}),
+            ClientContext,
+            #{max_age => 300}
+        )
+    ),
+
+    ok.
+
+%% A refreshed ID Token carries the *original* `auth_time` (OpenID Connect Core
+%% 1.0 section 12.2), so a `max_age` left in a reused opts map must not reject
+%% every refresh once that many seconds have passed.
+refresh_ignores_max_age_test() ->
+    {ClientContext, SignToken, Claims} = auth_time_fixture(),
+    IdToken = SignToken(Claims#{<<"auth_time">> => erlang:system_time(second) - 3600}),
+
+    HttpFun =
+        fun(post, _Request, _HttpOpts, _Opts, _Config) ->
+            {ok, {
+                {"HTTP/1.1", 200, "OK"},
+                [{"content-type", "application/json"}],
+                iolist_to_binary(
+                    json:encode(#{
+                        <<"access_token">> => <<"access">>,
+                        <<"token_type">> => <<"Bearer">>,
+                        <<"id_token">> => IdToken,
+                        <<"scope">> => <<"openid">>
+                    })
+                )
+            }}
+        end,
+
+    Opts = #{
+        expected_subject => <<"sub">>,
+        request_opts => #{http_adapter => {oidcc_http_adapter_test, #{request => HttpFun}}}
+    },
+
+    ?assertMatch(
+        {ok, #oidcc_token{}},
+        oidcc_token:refresh(<<"refresh_token">>, ClientContext, Opts)
+    ),
+
+    ?assertMatch(
+        {ok, #oidcc_token{}},
+        oidcc_token:refresh(<<"refresh_token">>, ClientContext, Opts#{max_age => 300})
+    ),
+
+    ok.
+
 auth_time_fixture() ->
     PrivDir = code:priv_dir(oidcc),
 

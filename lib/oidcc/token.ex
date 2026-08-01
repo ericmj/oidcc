@@ -366,9 +366,9 @@ defmodule Oidcc.Token do
   the token or `{:error, reason}` to reject it, in which case `reason` is
   returned to the caller unchanged.
 
-  The function runs inside the unknown `kid` retry, so it can be called twice
-  for the same token when a `refresh_jwks` function is configured. Keep it free
-  of side effects.
+  The claims come from a token whose signature has been verified but whose
+  `none` algorithm verdict has not been reached yet, so returning an error here
+  masks `{:none_alg_used, claims}`.
 
   ## Examples
 

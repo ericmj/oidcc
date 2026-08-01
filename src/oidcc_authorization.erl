@@ -232,10 +232,14 @@ maybe_append(_Key, undefined, QueryParams) ->
 maybe_append(Key, Value, QueryParams) ->
     [{Key, Value} | QueryParams].
 
--spec maybe_integer_to_binary(Value :: integer() | undefined) -> binary() | undefined.
+%% A `max_age' the caller made up is the caller's bug, so it crashes here naming
+%% the value, rather than going out on the wire as a negative number the provider
+%% has to make sense of. Remote input is the other side's problem and is reported
+%% as an error, not a crash: see `oidcc_token:verify_auth_time_claim/2'.
+-spec maybe_integer_to_binary(Value :: non_neg_integer() | undefined) -> binary() | undefined.
 maybe_integer_to_binary(undefined) ->
     undefined;
-maybe_integer_to_binary(Value) when is_integer(Value) ->
+maybe_integer_to_binary(Value) when is_integer(Value), Value >= 0 ->
     integer_to_binary(Value).
 
 -spec validate_purpose_required(Opts) -> ok | {error, purpose_required} when

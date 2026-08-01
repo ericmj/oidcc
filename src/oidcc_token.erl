@@ -170,9 +170,11 @@ The function is called with the decoded claims and must return `ok` to accept
 the token, or `{error, Reason}` to reject it. `Reason` is returned to the caller
 unchanged.
 
-It runs inside the unknown `kid` retry, so it can be called twice for the same
-token when a `refresh_jwks` function is configured. Keep it free of side
-effects.
+The claims it receives come from a token whose signature has been verified, but
+whose `none` algorithm verdict has not been reached yet: returning an error here
+masks `{none_alg_used, Claims}`. That is the safe direction, since a masked
+`none` token is rejected outright rather than handed on, but it means the
+function must not treat its input as fully accepted.
 """.
 -doc #{since => <<"3.9.0">>}.
 -type additional_claim_validation() ::
@@ -586,7 +588,7 @@ refresh(RefreshToken, ClientContext, Opts) ->
                 {ok, Token} ?=
                     retrieve_a_token(QueryString1, ClientContext, Opts, TelemetryOpts, true),
                 {ok, TokenRecord} ?=
-                    extract_response(Token, ClientContext, maps:put(nonce, any, Opts)),
+                    extract_response(Token, ClientContext, without_request_time_checks(Opts)),
                 case TokenRecord of
                     #oidcc_token{id = #oidcc_token_id{claims = #{<<"sub">> := ExpectedSub}}} ->
                         {ok, TokenRecord};
@@ -682,7 +684,7 @@ jwt_profile(Subject, ClientContext, Jwk, Opts) ->
                 {ok, Token} ?=
                     retrieve_a_token(QueryString1, ClientContext, Opts, TelemetryOpts, false),
                 {ok, TokenRecord} ?=
-                    extract_response(Token, ClientContext, maps:put(nonce, any, Opts)),
+                    extract_response(Token, ClientContext, without_request_time_checks(Opts)),
                 case TokenRecord of
                     #oidcc_token{id = none} ->
                         {ok, TokenRecord};
@@ -743,7 +745,7 @@ client_credentials(ClientContext, Opts) ->
             maybe
                 {ok, Token} ?=
                     retrieve_a_token(QueryString1, ClientContext, Opts, TelemetryOpts, true),
-                extract_response(Token, ClientContext, maps:put(nonce, any, Opts))
+                extract_response(Token, ClientContext, without_request_time_checks(Opts))
             end;
         false ->
             {error, {grant_type_not_supported, client_credentials}}
@@ -1056,9 +1058,9 @@ decoded claims after every built-in check has passed. Return `ok` to accept the
 token or `{error, Reason}` to reject it, in which case `Reason` is returned to
 the caller unchanged.
 
-The function runs inside the unknown `kid` retry, so it can be called twice for
-the same token when a `refresh_jwks` function is configured. Keep it free of
-side effects.
+The claims come from a token whose signature has been verified but whose `none`
+algorithm verdict has not been reached yet, so returning an error here masks
+`{none_alg_used, Claims}`.
 
 ## Examples
 
@@ -1250,7 +1252,7 @@ verify_azp_claim(_, _Mode) ->
     ok.
 
 -spec verify_exp_claim(Claims) -> ok | {error, error()} when Claims :: oidcc_jwt_util:claims().
-verify_exp_claim(#{<<"exp">> := Expiry}) ->
+verify_exp_claim(#{<<"exp">> := Expiry}) when is_number(Expiry) ->
     MaxClockSkew =
         case application:get_env(oidcc, max_clock_skew) of
             undefined -> 0;
@@ -1264,7 +1266,7 @@ verify_exp_claim(Claims) ->
     {error, {missing_claim, <<"exp">>, Claims}}.
 
 -spec verify_nbf_claim(Claims) -> ok | {error, error()} when Claims :: oidcc_jwt_util:claims().
-verify_nbf_claim(#{<<"nbf">> := Expiry}) ->
+verify_nbf_claim(#{<<"nbf">> := Expiry}) when is_number(Expiry) ->
     MaxClockSkew =
         case application:get_env(oidcc, max_clock_skew) of
             undefined -> 0;
@@ -1274,8 +1276,19 @@ verify_nbf_claim(#{<<"nbf">> := Expiry}) ->
         true -> {error, token_not_yet_valid};
         false -> ok
     end;
+verify_nbf_claim(#{<<"nbf">> := _NotANumber} = Claims) ->
+    {error, {missing_claim, <<"nbf">>, Claims}};
 verify_nbf_claim(_Claims) ->
     ok.
+
+%% `nonce' and `max_age' are properties of an authorization request. The refresh,
+%% JWT profile and client credentials flows have no such request, and OpenID
+%% Connect Core 1.0 section 12.2 requires a refreshed ID Token to carry the
+%% *original* `auth_time', so checking it against a `max_age' the caller left in
+%% its opts map would fail every refresh once that many seconds had passed.
+-spec without_request_time_checks(Opts) -> Opts when Opts :: map().
+without_request_time_checks(Opts) ->
+    maps:remove(max_age, maps:put(nonce, any, Opts)).
 
 %% OpenID Connect Core 1.0 section 3.1.3.7 step 12: when `max_age' was used, the
 %% `auth_time' claim is required and the client checks how much time has elapsed
@@ -1285,7 +1298,7 @@ verify_nbf_claim(_Claims) ->
     Claims :: oidcc_jwt_util:claims(), MaxAge :: non_neg_integer() | undefined.
 verify_auth_time_claim(_Claims, undefined) ->
     ok;
-verify_auth_time_claim(#{<<"auth_time">> := AuthTime}, MaxAge) ->
+verify_auth_time_claim(#{<<"auth_time">> := AuthTime}, MaxAge) when is_number(AuthTime) ->
     MaxClockSkew =
         case application:get_env(oidcc, max_clock_skew) of
             undefined -> 0;
